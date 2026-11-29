@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent
 SCENARIOS_BY_ORDER = {str(scenario.order_id): name for name, scenario in SCENARIOS.items()}
 ORDER_NUMBER = re.compile(r"(?<!\w)(\d+)(?!\w)")
 MODELS = {"ollama": OllamaModel, "openai": OpenAIModel}
+COLUMNS = (("Baseline", "baseline"), ("Retry x3 (mine)", "retry3"), ("Fixed", "fixed"))
+EMPTY_COLUMNS = ("", "", None) * len(COLUMNS)
 
 
 def scenario_for_question(question):
@@ -36,7 +38,9 @@ def describe(run):
         f"**Task outcome:** {run['task_outcome']}\n\n"
         f"**Model proposal:** {proposal}  ·  **Recommendation:** {run['recommendation']}\n\n"
         f"**Expected:** {run['evaluation']['expected']}  ·  **Evaluation:** {evaluation}\n\n"
-        f"**Stop reason:** {run['stop_reason'].replace('_', ' ')}"
+        f"**Stop reason:** {run['stop_reason'].replace('_', ' ')}\n\n"
+        f"**Policy version:** {run['policy_version'] or 'not retrieved'}  ·  "
+        f"**Policy attempts:** {run['policy_attempts']}  ·  **Retries:** {run['retry_count']}"
     )
 
 
@@ -59,25 +63,20 @@ def compare_runs(question, model_mode="ollama"):
     try:
         scenario = scenario_for_question(question)
     except ValueError as error:
-        return (str(error), "", "", None, "", "", None)
+        return (str(error), *EMPTY_COLUMNS)
 
     model_class = MODELS.get(model_mode)
     if model_class is None:
-        return ("Choose a model mode.", "", "", None, "", "", None)
+        return ("Choose a model mode.", *EMPTY_COLUMNS)
     if model_mode == "openai" and not os.getenv("OPENAI_API_KEY", "").strip():
-        return ("Set OPENAI_API_KEY in the local .env and restart the app.", "", "", None, "", "", None)
+        return ("Set OPENAI_API_KEY in the local .env and restart the app.", *EMPTY_COLUMNS)
 
     order_id = SCENARIOS[scenario].order_id
-    baseline = run_agent(scenario, "baseline", model_class(order_id))
-    fixed = run_agent(scenario, "fixed", model_class(order_id))
+    runs = [run_agent(scenario, profile, model_class(order_id)) for _, profile in COLUMNS]
     heading = f"Order #{order_id} · {scenario.replace('-', ' ').capitalize()}"
-    if baseline["stop_reason"] in ("ollama_unavailable", "ollama_model_missing"):
+    if runs[0]["stop_reason"] in ("ollama_unavailable", "ollama_model_missing"):
         heading += " — start Ollama and check that the configured model is installed."
-    return (
-        heading,
-        describe(baseline), trace_details(baseline), baseline,
-        describe(fixed), trace_details(fixed), fixed,
-    )
+    return (heading, *(item for run in runs for item in (describe(run), trace_details(run), run)))
 
 
 def create_app():
@@ -117,7 +116,7 @@ def create_app():
         result = gr.Markdown()
         outputs = [result]
         with gr.Row():
-            for title in ("Baseline", "Fixed"):
+            for title, _ in COLUMNS:
                 with gr.Column(min_width=360):
                     gr.Markdown(f"## {title}")
                     summary = gr.Markdown()

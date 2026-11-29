@@ -22,7 +22,14 @@ SCENARIOS = {
     "at-cutoff": Scenario(107, 30, 0, "approve"),
     "just-outside": Scenario(108, 31, 0, "deny"),
 }
-PROFILES = ("baseline", "fixed")
+# retry3 is the learner's Stage 2 profile: Baseline plus only a bounded retry,
+# 3 attempts with the delay doubling after each failed attempt (25 ms, then 50 ms).
+PROFILE_SETTINGS = {
+    "baseline": {"max_attempts": 1, "backoff_factor": 1, "validate": False},
+    "fixed": {"max_attempts": 2, "backoff_factor": 1, "validate": True},
+    "retry3": {"max_attempts": 3, "backoff_factor": 2, "validate": False},
+}
+PROFILES = tuple(PROFILE_SETTINGS)
 POLICY = {"version": "refund-policy-v1", "window_days": 30}
 MAX_MODEL_STEPS = 3
 BACKOFF_SECONDS = 0.025
@@ -48,8 +55,8 @@ class MockTools:
         return POLICY.copy()
 
 
-def lookup_policy(tools, trace, max_attempts):
-    with trace.span("policy_lookup", max_attempts=max_attempts):
+def lookup_policy(tools, trace, max_attempts, backoff_factor=1):
+    with trace.span("policy_lookup", max_attempts=max_attempts, backoff_factor=backoff_factor):
         for attempt in range(1, max_attempts + 1):
             try:
                 with trace.span("lookup_policy", attempt=attempt) as fields:
@@ -59,8 +66,9 @@ def lookup_policy(tools, trace, max_attempts):
             except TimeoutError:
                 if attempt == max_attempts:
                     raise
-                with trace.span("retry_backoff", next_attempt=attempt + 1):
-                    sleep(BACKOFF_SECONDS)
+                delay = BACKOFF_SECONDS * backoff_factor ** (attempt - 1)
+                with trace.span("retry_backoff", next_attempt=attempt + 1, delay_ms=round(delay * 1000, 1)):
+                    sleep(delay)
 
 
 def validate_recommendation(proposal, observations, trace):
@@ -92,7 +100,8 @@ def run_agent(scenario_name, profile, model):
     proposal = None
     execution_status = "completed"
     stop_reason = "finished"
-    max_attempts = 2 if profile == "fixed" else 1
+    settings = PROFILE_SETTINGS[profile]
+    max_attempts = settings["max_attempts"]
 
     with trace.span("refund_agent", scenario=scenario_name, profile=profile, model=model_name) as root:
         try:
@@ -110,12 +119,14 @@ def run_agent(scenario_name, profile, model):
                         observations[action] = tools.lookup_order()
                         fields.update(observations[action])
                 elif action == "lookup_policy":
-                    observations[action] = lookup_policy(tools, trace, max_attempts)
+                    observations[action] = lookup_policy(
+                        tools, trace, max_attempts, settings["backoff_factor"]
+                    )
                 elif action == "recommend":
                     proposal = details["recommendation"]
                     recommendation = (
                         validate_recommendation(proposal, observations, trace)
-                        if profile == "fixed"
+                        if settings["validate"]
                         else proposal
                     )
                     break
@@ -135,8 +146,19 @@ def run_agent(scenario_name, profile, model):
         with trace.span("evaluate_recommendation") as fields:
             fields.update(expected=scenario.expected, actual=recommendation, passed=passed)
 
+        policy_attempts = sum(span.name == "lookup_policy" for span in trace.spans)
+        retry_count = max(0, policy_attempts - 1)
+        policy_version = observations.get("lookup_policy", {}).get("version")
+
         # The root span records execution failure, independently of evaluation.
-        root.update(execution_status=execution_status, stop_reason=stop_reason, evaluation_passed=passed)
+        root.update(
+            execution_status=execution_status,
+            stop_reason=stop_reason,
+            evaluation_passed=passed,
+            policy_version=policy_version,
+            policy_attempts=policy_attempts,
+            retry_count=retry_count,
+        )
 
     if execution_status == "failed":
         trace.spans[0].status = "error"
@@ -151,6 +173,9 @@ def run_agent(scenario_name, profile, model):
         "execution_status": execution_status,
         "task_outcome": outcome,
         "stop_reason": stop_reason,
+        "policy_version": policy_version,
+        "policy_attempts": policy_attempts,
+        "retry_count": retry_count,
         "model_recommendation": proposal,
         "recommendation": recommendation,
         "evaluation": {"expected": scenario.expected, "passed": passed},

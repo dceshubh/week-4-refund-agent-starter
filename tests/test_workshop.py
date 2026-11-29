@@ -85,6 +85,50 @@ class AgentScenarios(unittest.TestCase):
         self.assertTrue(run["evaluation"]["passed"])
         self.assertFalse(named(run, "validate_eligibility"))
 
+    def test_run_reports_policy_version_and_retry_count(self):
+        expected = {
+            ("transient-timeout", "baseline"): (None, 1, 0),
+            ("transient-timeout", "fixed"): ("refund-policy-v1", 2, 1),
+            ("persistent-timeout", "fixed"): (None, 2, 1),
+            ("eligible", "baseline"): ("refund-policy-v1", 1, 0),
+            ("eligible", "fixed"): ("refund-policy-v1", 1, 0),
+        }
+        for (scenario, profile), (version, attempts, retries) in expected.items():
+            with self.subTest(scenario=scenario, profile=profile):
+                run = run_agent(scenario, profile, ApproveModelStub())
+                self.assertEqual(
+                    (run["policy_version"], run["policy_attempts"], run["retry_count"]),
+                    (version, attempts, retries),
+                )
+                root = run["spans"][0]["attributes"]
+                self.assertEqual(root["retry_count"], retries)
+                self.assertEqual(root["policy_version"], version)
+
+    def test_retry3_recovers_from_two_timeouts_with_doubling_backoff(self):
+        run = run_agent("persistent-timeout", "retry3", ApproveModelStub())
+        self.assertEqual([s["status"] for s in named(run, "lookup_policy")], ["error", "error", "ok"])
+        self.assertEqual([s["attributes"]["delay_ms"] for s in named(run, "retry_backoff")], [25.0, 50.0])
+        self.assertEqual((run["retry_count"], run["policy_version"]), (2, "refund-policy-v1"))
+        self.assertEqual(run["execution_status"], "completed")
+        # The scenario expects "review" (written for 2 attempts), so evaluation flags the change.
+        self.assertFalse(run["evaluation"]["passed"])
+
+    def test_retry3_does_not_validate_proposals(self):
+        run = run_agent("outside-window", "retry3", ApproveModelStub())
+        self.assertEqual(run["recommendation"], "approve")
+        self.assertFalse(named(run, "validate_eligibility"))
+
+    def test_retry3_transient_timeout_and_gives_up_after_three(self):
+        self.assertTrue(run_agent("transient-timeout", "retry3", ApproveModelStub())["evaluation"]["passed"])
+        from refund_agent import agent
+        agent.SCENARIOS["_always"] = agent.Scenario(199, 10, 99, "review")
+        try:
+            run = run_agent("_always", "retry3", ApproveModelStub())
+        finally:
+            del agent.SCENARIOS["_always"]
+        self.assertEqual(len(named(run, "lookup_policy")), 3)
+        self.assertEqual((run["stop_reason"], run["recommendation"]), ("policy_timeout", "review"))
+
     def test_trace_connects_tool_attempts_to_their_parent(self):
         run = run_agent("transient-timeout", "fixed", ApproveModelStub())
         spans = run["spans"]
@@ -109,7 +153,7 @@ class GradioWorkshop(unittest.TestCase):
 
     @patch.dict("app.MODELS", {"ollama": ApproveModelStub})
     def test_compare_callback_exposes_both_recommendations(self):
-        heading, before_summary, before_spans, before, after_summary, after_spans, after = compare_runs(
+        heading, before_summary, before_spans, before, _mine_summary, _mine_spans, _mine, after_summary, after_spans, after = compare_runs(
             "Can I get a refund for order 104?"
         )
         self.assertIn("Order #104", heading)
@@ -124,7 +168,7 @@ class GradioWorkshop(unittest.TestCase):
             with self.subTest(question=question):
                 message, *outputs = compare_runs(question)
                 self.assertIn("Enter one sample order number", message)
-                self.assertEqual(outputs, ["", "", None, "", "", None])
+                self.assertEqual(outputs, ["", "", None] * 3)
 
 
 if __name__ == "__main__":
